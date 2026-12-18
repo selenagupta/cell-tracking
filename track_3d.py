@@ -273,10 +273,14 @@ def align(frames, spacing, shifts, images=None, reference=None, keep=0.5, min_io
         out_frames.append(resample(frames[k], spacing, *total[k]))
         if images is not None:
             out_images.append(resample(images[k], spacing, *total[k], order=1))
+        r_k, t_k = total[k]
         rows.append(dict(t=k, cells_fitted=len(used), rotation_deg=rotation_deg(step[0]),
-                         rotation_from_first_deg=rotation_deg(total[k][0]),
+                         rotation_from_first_deg=rotation_deg(r_k),
                          rms_residual_um=float(np.sqrt(np.mean(res ** 2))),
-                         cells_used=" ".join(map(str, sorted(int(x) for x in used)))))
+                         cells_used=" ".join(map(str, sorted(int(x) for x in used))),
+                         # x_first = r x + t (µm, z y x): this time point into the first one's frame
+                         **{f"r_{a}{b}": r_k[i, j] for i, a in enumerate("zyx") for j, b in enumerate("zyx")},
+                         **{f"t_{a}_um": t_k[i] for i, a in enumerate("zyx")}))
     return out_frames, out_images, total, pd.DataFrame(rows)
 
 

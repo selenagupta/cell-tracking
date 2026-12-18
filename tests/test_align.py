@@ -109,6 +109,10 @@ def test_alignment_fixes_links_broken_by_a_turn():
     assert len(events) == 0
     assert np.allclose(table.rotation_deg, 10, atol=0.3)
     assert rotation_deg(transforms[2][0]) == pytest.approx(20, abs=0.5)
+    # The table holds each time point's full transform into the first one's frame.
+    last = table.iloc[-1]
+    r = np.array([[last[f"r_{a}{b}"] for b in "zyx"] for a in "zyx"])
+    assert np.allclose(r, transforms[2][0]) and np.allclose([last.t_z_um, last.t_y_um, last.t_x_um], transforms[2][1])
 
 
 def test_reference_cells_and_a_migrating_group():

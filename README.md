@@ -11,6 +11,8 @@ time-lapse .czi ──► segment_3d.py --time all ──► one 3D label volume
                 ──► track_3d.py ─────────────► drift, tracks, speed and volume change per cell, events
                 ──► mesh_3d.py, render_cells.py --color-by-id ──► 3D renders, one color per track   (3d-cell-segmentation)
                 ──► blender/render_tracks.py ──► the tracked cells and their paths in one 3D render
+time-lapse .czi ──► segment_3d.py --time all --spots green ──► spot positions per time point   (3d-cell-segmentation)
+                ──► spots_3d.py ─────────────► spot tracks with gap closing, speed, diffusion coefficient
 ```
 
 ## Example: a dense tissue imaged three times, 3.5 minutes apart
@@ -120,15 +122,42 @@ python track_3d.py -h                           # every parameter
 
 **Limits.** Carrying cells forward assumes cells move less than their core depth (1.5 µm) between time points, and it does not find divisions; for faster movement or divisions, link the separate segmentations instead. Speeds from a few time points include segmentation noise, as the two methods' different speeds on the same images show.
 
+## Tracking small spots (`spots_3d.py`)
+
+For small bright spots, such as small proteins imaged in a second channel, `spots_3d.py` links the spot positions that `segment_3d.py --time all --spots <color>` writes for each time point (`<name>_tNN_<color>_spots.csv`). It follows the linear assignment (LAP) framework of Jaqaman et al. (2008), which TrackMate also uses:
+
+1. **Frame to frame.** One assignment (Hungarian algorithm) on squared distance matches the spots of consecutive time points. Each spot may also end its track and each new spot start one, at the cost of a link of `--max-step` µm; longer links are not allowed. The sample's motion is removed first: from `track_3d.py`'s `_drift.csv` or `_alignment.csv` (`--frame`), or else from the spots themselves (link, remove the median displacement, link again).
+2. **Gap closing.** A spot that vanishes for up to `--max-gap` time points (it blinked, or left the focal plane) is rejoined by a second assignment over all track ends and starts. Random motion spreads with the square root of time, so the allowed distance grows as max_step × sqrt(gap + 1).
+3. **Motion.** Per track: path length, mean speed and, from the mean squared displacement (MSD = 6 D τ in 3D), a diffusion coefficient D.
+
+```bash
+python segment_3d.py movie.czi --time all --membrane magenta --spots green -o results   # in 3d-cell-segmentation
+python track_3d.py results/movie --align                                                # optional: the sample's motion
+python spots_3d.py results/movie --color green --frame results/movie_alignment.csv --max-step 1.5
+```
+
+There is no time-lapse of moving spots here yet, so it is checked on simulated ones (`benchmarks/spot_tracking.py`, raw numbers in `benchmarks/results/spot_tracking.csv`). The spots move at random on top of a drift of 0.5 µm per step, imaged every 30 s for 20 time points. Each spot is missed at 10 % of the time points. `--max-step` is 3 RMS steps, and the drift is estimated from the spots. Mean of 5 runs each:
+
+| RMS step | Spot spacing | Gap closing | True links found | Wrong links | Tracks per spot | D error |
+|---|---|---|---|---|---|---|
+| 0.95 µm | 5.4 µm | off | 89 % | 2.2 % | 2.6 | −11 % |
+| 0.95 µm | 5.4 µm | up to 2 missed | 97 % | 2.7 % | 1.04 | −6 % |
+| 0.95 µm | 3.7 µm | up to 2 missed | 92 % | 7.8 % | 1.09 | −2 % |
+| 1.34 µm | 5.4 µm | up to 2 missed | 95 % | 5.1 % | 1.07 | −6 % |
+| 1.90 µm | 5.4 µm | up to 2 missed | 88 % | 11.7 % | 1.12 | 0 % |
+| 1.90 µm | 3.7 µm | up to 2 missed | 72 % | 27.7 % | 1.09 | −2 % |
+
+Gap closing keeps each spot in about one track instead of two or three, for a small rise in wrong links. Linking gets hard once spots move by half their spacing between time points: image faster, or lower `--max-step`. Detection (`detect()`, a difference of Gaussians above median + 6 × MAD with sub-voxel centers) found all 40 rendered spots with no false ones, within 0.035 µm RMS, at 0.29 × 0.21 × 0.21 µm voxels.
+
 ## Setup
 
 ```bash
 poetry install            # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-poetry run pytest         # 12 tests on synthetic time-lapses with known motion and fading
+poetry run pytest         # 17 tests on synthetic time-lapses with known motion and fading
 ```
 
 `pip install bpy` (or Blender itself) for `blender/render_tracks.py`. Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
 ## Tests
 
-The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens.
+The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens. The spot tests cover leaving far spots unlinked, gap closing on blinking spots, recovering the drift and the diffusion coefficient, detecting rendered spots, and reading the alignment that `track_3d.py --align` writes.
