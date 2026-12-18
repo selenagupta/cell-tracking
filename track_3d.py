@@ -115,7 +115,7 @@ def cores(labels, spacing, depth_um):
     return out
 
 
-def propagate(frames, images, spacing, shifts, core_um=1.5, min_new=0.1, min_volume=30.0):
+def propagate(frames, images, spacing, shifts, core_um=1.5, min_new=0.1, min_volume=30.0, new_list=None):
     """Segment every time point after the first from the one before.
 
     The cells of time t - 1, moved by the drift and shrunk to their cores
@@ -124,10 +124,13 @@ def propagate(frames, images, spacing, shifts, core_um=1.5, min_new=0.1, min_vol
     segmentation that has less than `min_new` of its volume under those cores
     is new (it moved into view) and gets its own seed. Returns the new
     label volumes; ids carry over, so a cell keeps its id while it is seen.
+    `new_list(example, name)` makes the list they go in (default: in memory;
+    zarr_io.frames_like for one on disk).
     """
     from skimage import morphology, segmentation
 
-    out = [frames[0]]
+    out = [] if new_list is None else new_list(frames[0].astype(np.uint32), "propagated")
+    out.append(frames[0] if new_list is None else frames[0].astype(np.uint32))
     next_id = int(frames[0].max()) + 1
     min_vox = int(min_volume / np.prod(spacing))
     for t in range(1, len(frames)):
@@ -228,7 +231,7 @@ def drifts(volumes, spacing):
 
 
 def align(frames, spacing, shifts, images=None, reference=None, keep=0.5, min_iou=0.3, min_inside=0.5,
-          passes=10):
+          passes=10, new_list=None):
     """Rigid alignment of every time point onto the first, on reference cells (see registration.py).
 
     `shifts` are the drifts used for the first, shift-only linking.
@@ -247,9 +250,14 @@ def align(frames, spacing, shifts, images=None, reference=None, keep=0.5, min_io
         r, t, used, res = fit_rigid(p, q, keep=keep if ref is None else 1.0)
         return r, t, ids[used], res[used], s
 
+    make = new_list or (lambda example, name: [])
     total = [(np.eye(3), np.zeros(3))]
-    out_frames = [frames[0]]
-    out_images = None if images is None else [images[0]]
+    out_frames = make(frames[0], "aligned_labels")
+    out_frames.append(frames[0])
+    out_images = None
+    if images is not None:
+        out_images = make(images[0], "aligned_images")
+        out_images.append(images[0])
     ref = None if reference is None else set(int(x) for x in reference)
     rows = []
     for k in range(1, len(frames)):
@@ -399,14 +407,15 @@ def plot(frames, tracks, spacing, path, z=None, images=None, arrow_scale=5.0):
     from skimage.segmentation import find_boundaries
 
     n = len(frames)
+    shown = list(range(n)) if n <= 4 else sorted(set(np.linspace(0, n - 1, 4).round().astype(int)))
     z = frames[0].shape[0] // 2 if z is None else z
     span = tracks.groupby("track").t.nunique()
     full = set(span.index[span == n])
     colors = np.array([(0, 0, 0)] + [id_color(i) if i in full else (0.45, 0.45, 0.45)
                                      for i in range(1, int(tracks.track.max()) + 1)])
     ext = (0, frames[0].shape[2] * spacing[2], frames[0].shape[1] * spacing[1], 0)
-    fig, axes = plt.subplots(1, n + 1, figsize=(4.2 * (n + 1), 4.8), facecolor="black")
-    for t, ax in enumerate(axes[:n]):
+    fig, axes = plt.subplots(1, len(shown) + 1, figsize=(4.2 * (len(shown) + 1), 4.8), facecolor="black")
+    for t, ax in zip(shown, axes[:-1]):
         lab = frames[t][z]
         g = tracks[tracks.t == t]
         lut = np.zeros(int(frames[t].max()) + 1, int)
@@ -422,7 +431,7 @@ def plot(frames, tracks, spacing, path, z=None, images=None, arrow_scale=5.0):
         img[find_boundaries(lab, mode="inner")] = 0
         ax.imshow(img, extent=ext)
         ax.set_title(f"{g.time_s.iloc[0] / 60:.1f} min, z = {z * spacing[0]:.1f} µm", color="white")
-    ax = axes[n]
+    ax = axes[-1]
     ax.set_facecolor("black")
     for tid, g in tracks[tracks.track.isin(full)].sort_values("t").groupby("track"):
         x, y = g.x_drift_corrected_um.to_numpy(), g.y_drift_corrected_um.to_numpy()
@@ -448,7 +457,7 @@ def raw_channels(overview):
     with tifffile.TiffFile(overview) as tif:
         stack = tif.asarray()
         names = list((tif.imagej_metadata or {}).get("Labels", []))[:2] or ["channel_0", "channel_1"]
-    return names, [stack[:, 0], stack[:, 1]]
+    return names, [stack[:, 0].copy(), stack[:, 1].copy()]  # copies, so the 4-channel stack is freed
 
 
 def main():
@@ -476,14 +485,30 @@ def main():
     ap.add_argument("--keep", type=float, default=0.5,
                     help="with automatic --align: share of the linked cells the fit keeps")
     ap.add_argument("--plot-z", type=int, default=None, help="z plane shown in the figure (default: middle)")
+    ap.add_argument("--chunked", action="store_true",
+                    help="keep only a few time points in memory: read each when it is needed and write "
+                         "computed ones to zarr scratch files (for long time-lapses; same results)")
     ap.add_argument("-o", "--out", type=Path, help="output folder (default: next to the labels)")
     p = ap.parse_args()
 
+    out, name = p.out or p.prefix.parent, p.prefix.name
+    out.mkdir(parents=True, exist_ok=True)
     found = find_frames(p.prefix)
-    frames, spacing = [], None
-    for _, f in found:
-        lab, spacing = read_labels(f)
-        frames.append(lab)
+    spacing = read_labels(found[0][1])[1]
+    new_list, scratch = None, None
+    if p.chunked:
+        import tempfile
+
+        from zarr_io import LazyFrames, frames_like
+
+        scratch = Path(tempfile.mkdtemp(prefix=f"{name}_scratch_", dir=out))
+
+        def new_list(example, what):
+            return frames_like(example, scratch / f"{what}.zarr")
+
+        frames = LazyFrames(len(found), lambda k: read_labels(found[k][1])[0])
+    else:
+        frames = [read_labels(f)[0] for _, f in found]
     numbers = [t for t, _ in found]
     times_csv = p.prefix.with_name(p.prefix.name + "_times.csv")
     if times_csv.exists():
@@ -497,7 +522,10 @@ def main():
     overviews = [Path(str(f).replace("_cell_labels.tif", "_overview.tif")) for _, f in found]
     images = None
     if all(o.exists() for o in overviews):
-        images = [membrane_image(o, p.membrane) for o in overviews]
+        if p.chunked:
+            images = LazyFrames(len(overviews), lambda k: membrane_image(overviews[k], p.membrane))
+        else:
+            images = [membrane_image(o, p.membrane) for o in overviews]
     elif p.propagate:
         raise SystemExit("--propagate needs the <name>_tNN_overview.tif files from segment_3d.py")
     bleach = fits = factors = None
@@ -505,9 +533,14 @@ def main():
         # Photobleaching check on the raw channels, inside the segmented tissue.
         import bleaching
 
-        loaded = [raw_channels(o) for o in overviews]
-        names, channels = loaded[0][0], [c for _, c in loaded]
-        bleach = bleaching.measure(channels, [f > 0 for f in frames], times, names)
+        names = raw_channels(overviews[0])[0]
+        if p.chunked:
+            channels = LazyFrames(len(overviews), lambda k: raw_channels(overviews[k])[1])
+            masks = LazyFrames(len(frames), lambda k: frames[k] > 0)
+        else:
+            channels = [raw_channels(o)[1] for o in overviews]
+            masks = [f > 0 for f in frames]
+        bleach = bleaching.measure(channels, masks, times, names)
         fits, factors = bleaching.corrections(bleach)
     if p.no_drift:
         shifts = [np.zeros(3)] * len(frames)
@@ -517,7 +550,7 @@ def main():
     transforms, alignment = None, None
     if p.align or p.reference:
         frames, images, transforms, alignment = align(frames, spacing, shifts, images, p.reference, p.keep,
-                                                      p.min_iou, p.min_inside)
+                                                      p.min_iou, p.min_inside, new_list=new_list)
         shifts = [np.zeros(3)] * len(frames)
         how = f"on {len(p.reference)} reference cells" if p.reference else \
             f"on the {p.keep:.0%} of cells that fit best"
@@ -525,7 +558,7 @@ def main():
     separate = frames
     if p.propagate:
         print(f"carrying cells forward (cores {p.core} µm inside)")
-        frames = propagate(frames, images, spacing, shifts, core_um=p.core)
+        frames = propagate(frames, images, spacing, shifts, core_um=p.core, new_list=new_list)
 
     tracks, events, drift, (steps, shifts) = track(frames, spacing, times, p.min_iou, p.min_inside, shifts)
     tracks["t"] = tracks.t.map(dict(enumerate(numbers)))
@@ -560,8 +593,6 @@ def main():
             tracks.loc[m, ["z_um", "y_um", "x_um"]] = (aligned - tt) @ r  # r^T (x - t), row-wise
     summary = summarize(tracks)
 
-    out, name = p.out or p.prefix.parent, p.prefix.name
-    out.mkdir(parents=True, exist_ok=True)
     tracks.round(3).to_csv(out / f"{name}_tracks.csv", index=False)
     summary.to_csv(out / f"{name}_track_summary.csv", index=False)
     events.to_csv(out / f"{name}_events.csv", index=False)
@@ -577,18 +608,32 @@ def main():
 
     import tifffile
 
-    painted = np.zeros((len(frames),) + frames[0].shape, np.uint16)
-    res = (1 / spacing[2], 1 / spacing[1])
-    for k, (t, lab) in enumerate(zip(numbers, frames)):
-        g = tracks[tracks.t == t]
+    def painted(k):
+        g = tracks[tracks.t == numbers[k]]
+        lab = frames[k]
         lut = np.zeros(int(lab.max()) + 1, np.uint16)
         lut[g.cell_id.to_numpy()] = g.track.to_numpy()
-        painted[k] = lut[lab]
-        # One 3D file per time point too, for 3d-cell-segmentation's mesh_3d.py and Blender renders.
-        tifffile.imwrite(out / f"{name}_t{t:02d}_tracks.tif", painted[k], imagej=True, compression="zlib",
+        return lut[lab]
+
+    res = (1 / spacing[2], 1 / spacing[1])
+    for k, t in enumerate(numbers):
+        # One 3D file per time point, for 3d-cell-segmentation's mesh_3d.py and Blender renders.
+        tifffile.imwrite(out / f"{name}_t{t:02d}_tracks.tif", painted(k), imagej=True, compression="zlib",
                          resolution=res, metadata=dict(spacing=spacing[0], unit="um", axes="ZYX"))
-    tifffile.imwrite(out / f"{name}_tracks.tif", painted, imagej=True, compression="zlib",
-                     resolution=res, metadata=dict(spacing=spacing[0], unit="um", axes="TZYX"))
+    if p.chunked:
+        # The whole time-lapse of track ids as OME-Zarr, written one time point at a time.
+        import shutil
+
+        from zarr_io import write_ome_zarr
+
+        write_ome_zarr(out / f"{name}_tracks.ome.zarr", len(frames), lambda k: painted(k)[None], spacing,
+                       times, ["tracks"])
+        stack_name = "_tracks.ome.zarr"
+    else:
+        tifffile.imwrite(out / f"{name}_tracks.tif", np.stack([painted(k) for k in range(len(frames))]),
+                         imagej=True, compression="zlib", resolution=res,
+                         metadata=dict(spacing=spacing[0], unit="um", axes="TZYX"))
+        stack_name = "_tracks.tif"
     plot(frames, tracks.assign(t=tracks.t.map({t: k for k, t in enumerate(numbers)})), spacing,
          out / f"{name}_tracks.png", z=p.plot_z, images=images)
 
@@ -620,8 +665,10 @@ def main():
         n = skip_check(frames, steps, shifts, p.min_iou, p.min_inside)
         print(f"  skip check, direct t -> t+2 links vs the two-step chain: {n['agree']} agree, "
               f"{n['differ']} differ, {n['unlinked']} without a direct link")
+    if scratch is not None:
+        shutil.rmtree(scratch, ignore_errors=True)
     print(f"-> {out / name}_tracks.csv, _track_summary.csv, _events.csv, "
-          f"{'_alignment.csv' if alignment is not None else '_drift.csv'}, _tracks.tif, "
+          f"{'_alignment.csv' if alignment is not None else '_drift.csv'}, {stack_name}, "
           f"_tNN_tracks.tif, _tracks.png")
 
 

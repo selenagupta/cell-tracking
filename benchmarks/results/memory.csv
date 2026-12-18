@@ -1,0 +1,7 @@
+mode,time_points,seconds,peak_gb,data_gb
+memory,4,9.0,2.6,0.6
+memory,8,21.9,4.92,1.2
+memory,12,30.4,7.27,1.79
+chunked,12,20.7,2.09,1.79
+chunked,70,119.2,2.42,10.47
+memory (extrapolated),70,,41.1,

@@ -13,6 +13,7 @@ time-lapse .czi ──► segment_3d.py --time all ──► one 3D label volume
                 ──► blender/render_tracks.py ──► the tracked cells and their paths in one 3D render
 time-lapse .czi ──► segment_3d.py --time all --spots green ──► spot positions per time point   (3d-cell-segmentation)
                 ──► spots_3d.py ─────────────► spot tracks with gap closing, speed, diffusion coefficient
+time-lapse .czi ──► zarr_io.py ──────────────► OME-Zarr store for long time-lapses (Dask, napari)
 ```
 
 ## Example: a dense tissue imaged three times, 3.5 minutes apart
@@ -115,7 +116,7 @@ python track_3d.py -h                           # every parameter
 | `<name>_drift.csv` | Drift per step and in total (µm) |
 | `<name>_bleaching.csv`, `<name>_bleaching.png` | Per channel and time point: mean inside and outside the tissue, signal, Otsu threshold, share of tissue above the first and the own threshold, and the fitted decay |
 | `<name>_alignment.csv` | With `--align`, instead of `_drift.csv`: per step, the fitted turn, the turn from the first time point, how many cells the fit used and which (ids at the time point before), and their RMS distance from the fitted motion |
-| `<name>_tracks.tif`, `<name>_tNN_tracks.tif` | Cells painted with their track id: one T Z Y X stack for Fiji or napari, and one 3D file per time point for `mesh_3d.py`; with `--align`, resampled into the first time point's frame |
+| `<name>_tracks.tif`, `<name>_tNN_tracks.tif` | Cells painted with their track id: one T Z Y X stack for Fiji or napari (with `--chunked`: `<name>_tracks.ome.zarr` instead), and one 3D file per time point for `mesh_3d.py`; with `--align`, resampled into the first time point's frame |
 | `<name>_tracks.png` | One z plane per time point colored by track, and each followed cell's path |
 
 `render_cells.py --color-by-id` gives every id a fixed color, the same as in `_tracks.png`, so a tracked cell has the same color in the render of every time point.
@@ -147,17 +148,46 @@ There is no time-lapse of moving spots here yet, so it is checked on simulated o
 | 1.90 µm | 5.4 µm | up to 2 missed | 88 % | 11.7 % | 1.12 | 0 % |
 | 1.90 µm | 3.7 µm | up to 2 missed | 72 % | 27.7 % | 1.09 | −2 % |
 
-Gap closing keeps each spot in about one track instead of two or three, for a small rise in wrong links. Linking gets hard once spots move by half their spacing between time points: image faster, or lower `--max-step`. Detection (`detect()`, a difference of Gaussians above median + 6 × MAD with sub-voxel centers) found all 40 rendered spots with no false ones, within 0.035 µm RMS, at 0.29 × 0.21 × 0.21 µm voxels.
+Gap closing keeps each spot in about one track instead of two or three, for a small rise in wrong links. Linking gets hard once spots move by half their spacing between time points: image faster, or lower `--max-step`. Detection (`detect()`, a difference of Gaussians above median + 6 × MAD with sub-voxel centers) found all 40 rendered spots with no false ones, within 0.034 µm RMS, at 0.29 × 0.21 × 0.21 µm voxels.
+
+## Long time-lapses: OME-Zarr and chunked processing
+
+A long time-lapse does not fit in memory. 70 time points of 2 × 157 × 488 × 488 voxels are 10.5 GB as 16-bit and 21 GB as the 32-bit floats the processing works in. `zarr_io.py` keeps the images on disk as OME-Zarr and hands out one time point at a time:
+
+- **Conversion.** `python zarr_io.py movie.czi movie.ome.zarr [--labels results/movie]` writes the `.czi` one time point at a time as OME-Zarr (NGFF 0.4: axes t, c, z, y, x with the voxel size, time step and channel names) in chunks of 1 × 1 × 32 × 256 × 256 voxels, compressed with Blosc (zstd, lossless). `--labels` adds the cell labels from 3d-cell-segmentation as an NGFF label image. The store reads correctly with ome-zarr-py, the reader napari's OME-Zarr plugin uses. The example time-lapse converts in 9 s to 169 MB with its labels (the `.czi` is 449 MB), and reads back identical to the original voxels.
+- **Dask.** `open_ome_zarr` opens a store as a lazy Dask array, and `per_frame` / `per_step` run a function on every time point (or pair of consecutive time points) two at a time, so memory stays at a few time points whatever the length.
+- **`track_3d.py --chunked`.** Reads each time point's labels and images when it is needed and keeps only the last three of each in memory, writes the volumes it computes (aligned, carried forward) to zarr scratch files that it deletes at the end, and writes the track ids as `<name>_tracks.ome.zarr` instead of one TIFF stack. The results are the same as without it.
+
+**Memory benchmark** (`benchmarks/memory.py`, raw numbers in `benchmarks/results/memory.csv`). There is no 70-time-point time-lapse here, so the benchmark makes one from the example's three time points, each shifted by one voxel more than the last, like a drifting sample. It runs the steps that need every voxel of every time point: the threshold and foreground level of each channel and time point (as in the photobleaching check) and the drift between consecutive time points (cross-correlation of the membrane channel). Each run is its own process; peak memory is its peak resident set size, on a machine with 15 GB of memory and 4 cores.
+
+| Time points | Data (16-bit) | Everything in memory: peak, time | Chunked from OME-Zarr with Dask: peak, time |
+|---|---|---|---|
+| 4 | 0.60 GB | 2.60 GB, 9 s | |
+| 8 | 1.20 GB | 4.92 GB, 22 s | |
+| 12 | 1.79 GB | 7.27 GB, 30 s | 2.09 GB, 21 s |
+| 70 | 10.5 GB | about 41 GB (0.58 GB per time point; does not fit) | 2.42 GB, 119 s |
+
+Both modes give identical numbers. Held in memory, each time point costs about four times its 16-bit size (the 32-bit copy plus the cross-correlation's working arrays); chunked, the peak stays near 2.4 GB from 12 to 70 time points.
+
+**The tracker itself** (`benchmarks/memory_tracking.py`, raw numbers in `benchmarks/results/memory_tracking.csv`). The same kind of long series, made from the example's segmentations (labels and overviews), linked by `track_3d.py` with and without `--chunked`:
+
+| Time points | In memory: peak, time | `--chunked`: peak, time |
+|---|---|---|
+| 4 | 2.36 GB, 45 s | 2.32 GB, 52 s |
+| 12 | 6.73 GB, 124 s | 2.32 GB, 140 s |
+
+The tracks are the same both ways. In memory, the peak grows by 0.55 GB per time point (about 38 GB for 70); with `--chunked` it stays at 2.3 GB, for about 12 % more time spent reading from disk. On the example's own three time points with `--align --propagate`, the two modes write identical tables and track ids.
+
 
 ## Setup
 
 ```bash
 poetry install            # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-poetry run pytest         # 17 tests on synthetic time-lapses with known motion and fading
+poetry run pytest         # 22 tests on synthetic time-lapses with known motion and fading
 ```
 
 `pip install bpy` (or Blender itself) for `blender/render_tracks.py`. Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
 ## Tests
 
-The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens. The spot tests cover leaving far spots unlinked, gap closing on blinking spots, recovering the drift and the diffusion coefficient, detecting rendered spots, and reading the alignment that `track_3d.py --align` writes.
+The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens. The spot tests cover leaving far spots unlinked, gap closing on blinking spots, recovering the drift and the diffusion coefficient, detecting rendered spots, and reading the alignment that `track_3d.py --align` writes. The storage tests cover the lazy lists, an OME-Zarr round trip with labels, per-time-point runs with Dask, and `--chunked` giving the same tracks and track ids as a run in memory.

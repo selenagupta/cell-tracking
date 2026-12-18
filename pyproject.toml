@@ -12,6 +12,9 @@ dependencies = [
     "imagecodecs",
     "pandas",
     "matplotlib",
+    "zarr (>=3)",
+    "dask (>=2025)",
+    "czifile (>=2026.12.12,<2027.0.0)",
 ]
 
 [tool.poetry]
