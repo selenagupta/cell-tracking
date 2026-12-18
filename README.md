@@ -1,6 +1,6 @@
 # cell-tracking
 
-Collective cell migration tracking: follows every cell of a dense tissue through a 3D time-lapse in Python. It removes the drift of the whole sample, links each cell to itself at the next time point by overlap with the Hungarian algorithm, and reports splits, merges, entries and exits. An optional mode carries each cell forward as the seed for the next time point's segmentation, which keeps the segmentation consistent over time.
+Collective cell migration tracking: follows every cell of a dense tissue through a 3D time-lapse in Python. It removes the drift of the whole sample (and, optionally, its turning, by rigid alignment on reference cells), links each cell to itself at the next time point by overlap with the Hungarian algorithm, and reports splits, merges, entries and exits. An optional mode carries each cell forward as the seed for the next time point's segmentation, which keeps the segmentation consistent over time.
 
 The cells are segmented by [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation) (intensity thresholds, morphology and a seeded 3D watershed on two-color Zeiss `.czi` z-stacks), which also makes the meshes and Blender renders.
 
@@ -43,15 +43,34 @@ python mesh_3d.py results/timelapse_1-2-3_t00_tracks.tif -o results/meshes_t00
 python blender/render_cells.py results/meshes_t00/cells.obj --color-by-id -o results/tracks_t00.png
 ```
 
+### Rigid alignment on reference cells (`--align`)
+
+The sample also turns between time points. With `--align`, a rotation and translation fitted to the cells that hold still (picked automatically here, as the half of the linked cells that fit one rigid motion best) shows a turn of 2.4° per step, mostly about the z axis. That is stable: keeping 30 %, 50 % or 70 % of the cells gives 2.3° to 2.7°. At 20 µm from the center of the turn, 2.4° moves a cell 0.8 µm, more than the drift itself. Aligning every time point onto the first before linking:
+
+| | Separate, linked | + `--align` | `--propagate` | + `--align` |
+|---|---|---|---|---|
+| Followed through all three time points | 33 | 36 | 52 | 54 |
+| Direct link vs the chain (agree, differ, not linked) | 24, 2, 7 | 31, 0, 5 | 46, 0, 6 | 50, 0, 4 |
+| Median speed of followed cells | 0.63 µm/min | 0.58 µm/min | 0.43 µm/min | 0.40 µm/min |
+| Run time | 23 s | 92 s | 95 s | 173 s |
+
+The fitted cells' centroids lie 1.2 to 1.3 µm (RMS) from the fitted motion, which includes their own movement and segmentation noise. Picked automatically, the reference cells are the half that move most like one rigid body. In collective migration that half may be moving together, and its motion would then be removed as if it were the sample's. Naming cells known not to migrate (`--reference`) avoids that.
+
+```bash
+python track_3d.py results/timelapse_1-2-3 --propagate --align                 # reference cells picked automatically
+python track_3d.py results/timelapse_1-2-3 --propagate --reference 12 40 77    # ids in the first time point's labels
+```
+
 Segmentation took 272 s for the three time points (3.6 GB peak memory), tracking 95 s with `--propagate` (3.2 GB), on a 4-core cloud VM.
 
 ## How it works (`track_3d.py`)
 
 1. **Drift.** The shift of the whole sample between consecutive time points, by cross-correlation of the membrane images (taken from `<name>_tNN_overview.tif`; the cell masks are used if those are missing). Positions are reported as measured and with the drift removed, in the first time point's frame.
-2. **Carry forward** (`--propagate`). From the second time point on, the cells of the time point before, moved by the drift and shrunk to their cores (`--core`, 1.5 µm inside their boundary), seed a watershed on the new membrane image, inside the new cell mask. A cell of the new time point's own segmentation with less than 10 % of its volume under those cores is new (it moved into view) and gets its own seed.
-3. **Link.** Every cell is compared with every cell of the next time point by their overlap (intersection over union, IoU) after the drift is removed. One-to-one links maximize the total IoU (Hungarian algorithm); links below `--min-iou` (0.3) are dropped.
-4. **Events.** An unlinked cell lying mostly (`--min-inside`, 50 %) inside a linked cell of the time point before is a *split* of that cell: a division, or the segmentation cutting a cell in two. The reverse is a *merge*. Other unlinked cells start or end a track (entering or leaving the imaged volume, or lost by the segmentation).
-5. **Check.** With no hand-made tracks to compare with, the first and last time points are also linked directly, and those links are compared with the chain through the time points between.
+2. **Rigid alignment** (`--align`, `--reference`; `registration.py`). Cells are linked once with the drift alone, and the linked cells' centroids give a rotation and translation from each time point onto the one before (Kabsch: least squares, from the SVD of the centroids' cross-covariance). The fit uses the reference cells given by `--reference` (followed through the links), or else trimmed least squares: refit on the `--keep` share (50 %) of cells that fit best until that set stops changing, so migrating cells and wrong links drop out. Like ICP, the time point is then moved by the fit, linked again and the fit refined until it stops changing. Every time point is resampled into the first one's frame (labels by nearest voxel, membrane images linearly) and the steps below run on the aligned time-lapse. Distances are in µm, so the anisotropic voxels do not bias the fit. On a synthetic sheet of 37 cells turning 10° per step, it finds the turn within 0.1° and follows every cell, where the drift alone loses 5 of them. It fails once most of the first, drift-only links are wrong (at 15° per step on that sheet).
+3. **Carry forward** (`--propagate`). From the second time point on, the cells of the time point before, moved by the drift and shrunk to their cores (`--core`, 1.5 µm inside their boundary), seed a watershed on the new membrane image, inside the new cell mask. A cell of the new time point's own segmentation with less than 10 % of its volume under those cores is new (it moved into view) and gets its own seed.
+4. **Link.** Every cell is compared with every cell of the next time point by their overlap (intersection over union, IoU) after the drift is removed. One-to-one links maximize the total IoU (Hungarian algorithm); links below `--min-iou` (0.3) are dropped.
+5. **Events.** An unlinked cell lying mostly (`--min-inside`, 50 %) inside a linked cell of the time point before is a *split* of that cell: a division, or the segmentation cutting a cell in two. The reverse is a *merge*. Other unlinked cells start or end a track (entering or leaving the imaged volume, or lost by the segmentation).
+6. **Check.** With no hand-made tracks to compare with, the first and last time points are also linked directly, and those links are compared with the chain through the time points between.
 
 ```bash
 python track_3d.py results/<name>               # link the separate segmentations
@@ -63,11 +82,12 @@ python track_3d.py -h                           # every parameter
 
 | File | Contents |
 |---|---|
-| `<name>_tracks.csv` | One row per cell per time point: track, cell id, volume, position as measured and drift-corrected, IoU with the time point before, edge contact, class, parent track |
+| `<name>_tracks.csv` | One row per cell per time point: track, cell id, volume, position as measured and in the first time point's frame (drift removed, or aligned with `--align`), IoU with the time point before, edge contact, class, parent track |
 | `<name>_track_summary.csv` | One row per track: first and last time point, parent, net displacement, path length, mean speed (µm/min), volume change |
 | `<name>_events.csv` | Splits, merges, starts and ends |
 | `<name>_drift.csv` | Drift per step and in total (µm) |
-| `<name>_tracks.tif`, `<name>_tNN_tracks.tif` | Cells painted with their track id: one T Z Y X stack for Fiji or napari, and one 3D file per time point for `mesh_3d.py` |
+| `<name>_alignment.csv` | With `--align`, instead of `_drift.csv`: per step, the fitted turn, the turn from the first time point, how many cells the fit used and which (ids at the time point before), and their RMS distance from the fitted motion |
+| `<name>_tracks.tif`, `<name>_tNN_tracks.tif` | Cells painted with their track id: one T Z Y X stack for Fiji or napari, and one 3D file per time point for `mesh_3d.py`; with `--align`, resampled into the first time point's frame |
 | `<name>_tracks.png` | One z plane per time point colored by track, and each followed cell's path |
 
 `render_cells.py --color-by-id` gives every id a fixed color, the same as in `_tracks.png`, so a tracked cell has the same color in the render of every time point.
@@ -78,11 +98,11 @@ python track_3d.py -h                           # every parameter
 
 ```bash
 poetry install            # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-poetry run pytest         # 4 tests on synthetic time-lapses with known motion
+poetry run pytest         # 9 tests on synthetic time-lapses with known motion
 ```
 
 Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
 ## Tests
 
-The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation.
+The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells.

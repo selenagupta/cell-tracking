@@ -8,6 +8,8 @@ from one time point to the next:
    found by phase correlation of the cell masks of consecutive time points
    (sub-voxel), and positions are reported both as measured and with the
    drift removed (in the first time point's frame).
+   With `--align`, every time point is also turned onto the first by a
+   rigid fit to cells that hold still (see registration.py).
 2. **Overlap.** After undoing the drift, every cell at time t is compared
    with every cell at t + 1 by their overlap (intersection over union, IoU).
 3. **Assignment.** One-to-one links are chosen to maximize the total IoU
@@ -223,6 +225,59 @@ def drifts(volumes, spacing):
     return [np.zeros(3)] + [estimate_drift(volumes[t - 1], volumes[t], spacing) for t in range(1, len(volumes))]
 
 
+def align(frames, spacing, shifts, images=None, reference=None, keep=0.5, min_iou=0.3, min_inside=0.5,
+          passes=10):
+    """Rigid alignment of every time point onto the first, on reference cells (see registration.py).
+
+    `shifts` are the drifts used for the first, shift-only linking.
+    `reference`: cell ids in the first time point to fit on (followed through
+    the links); None picks them by trimmed least squares, keeping the `keep`
+    share of linked cells that fit best. Returns (aligned frames, aligned
+    images or None, transforms to the first time point's frame, table of the
+    fitted steps).
+    """
+    from registration import compose, fit_rigid, matched_centroids, resample, rotation_deg
+
+    def fit(la, lb, shift, ref):
+        s = link(la, lb, shift, min_iou, min_inside)
+        links = [x for x in s["links"] if ref is None or x[0] in ref]
+        p, q, ids = matched_centroids(la, lb, links, spacing)
+        r, t, used, res = fit_rigid(p, q, keep=keep if ref is None else 1.0)
+        return r, t, ids[used], res[used], s
+
+    total = [(np.eye(3), np.zeros(3))]
+    out_frames = [frames[0]]
+    out_images = None if images is None else [images[0]]
+    ref = None if reference is None else set(int(x) for x in reference)
+    rows = []
+    for k in range(1, len(frames)):
+        # First pass on the drift alone. Then, like ICP: move time k by the fit so
+        # far, link again (recovering links the turn broke) and refine, until the
+        # update is negligible.
+        r, t, used, res, s = fit(frames[k - 1], frames[k], shifts[k], ref)
+        step = (r, t)
+        for _ in range(passes):
+            moved = resample(frames[k], spacing, *step)
+            r, t, used, res, s = fit(frames[k - 1], moved, np.zeros(3), ref)
+            step = compose((r, t), step)
+            if rotation_deg(r) < 0.01 and np.linalg.norm(t) < 0.01:
+                break
+        if ref is not None:
+            ref = {j for i, j, _ in s["links"] if i in ref}
+            if len(ref) < 3:
+                raise SystemExit(f"fewer than 3 reference cells are still linked at time point {k}")
+        # Previous time point's cells were already moved into the first frame's coordinates.
+        total.append(compose(total[k - 1], step))
+        out_frames.append(resample(frames[k], spacing, *total[k]))
+        if images is not None:
+            out_images.append(resample(images[k], spacing, *total[k], order=1))
+        rows.append(dict(t=k, cells_fitted=len(used), rotation_deg=rotation_deg(step[0]),
+                         rotation_from_first_deg=rotation_deg(total[k][0]),
+                         rms_residual_um=float(np.sqrt(np.mean(res ** 2))),
+                         cells_used=" ".join(map(str, sorted(int(x) for x in used)))))
+    return out_frames, out_images, total, pd.DataFrame(rows)
+
+
 def track(frames, spacing, times, min_iou=0.3, min_inside=0.5, shifts=None):
     """Link a list of label volumes. `shifts`: from drifts() (default: from the cell masks).
 
@@ -396,6 +451,14 @@ def main():
     ap.add_argument("--membrane", default=None, metavar="COLOR",
                     help="the membrane channel, if segment_3d.py was run with --membrane")
     ap.add_argument("--no-drift", action="store_true", help="assume the sample did not move")
+    ap.add_argument("--align", action="store_true",
+                    help="before linking, align every time point onto the first with a rotation and "
+                         "translation fitted to the cells that hold still (see registration.py)")
+    ap.add_argument("--reference", nargs="+", type=int, metavar="ID",
+                    help="with --align: fit on these cells (ids in the first time point's labels), e.g. "
+                         "cells known not to migrate; default: picked automatically")
+    ap.add_argument("--keep", type=float, default=0.5,
+                    help="with automatic --align: share of the linked cells the fit keeps")
     ap.add_argument("--plot-z", type=int, default=None, help="z plane shown in the figure (default: middle)")
     ap.add_argument("-o", "--out", type=Path, help="output folder (default: next to the labels)")
     p = ap.parse_args()
@@ -426,6 +489,14 @@ def main():
     else:
         shifts = drifts(images if images is not None else frames, spacing)
         print(f"drift from the {'membrane images' if images is not None else 'cell masks'}")
+    transforms, alignment = None, None
+    if p.align or p.reference:
+        frames, images, transforms, alignment = align(frames, spacing, shifts, images, p.reference, p.keep,
+                                                      p.min_iou, p.min_inside)
+        shifts = [np.zeros(3)] * len(frames)
+        how = f"on {len(p.reference)} reference cells" if p.reference else \
+            f"on the {p.keep:.0%} of cells that fit best"
+        print(f"aligned every time point onto the first {how}")
     separate = frames
     if p.propagate:
         print(f"carrying cells forward (cores {p.core} µm inside)")
@@ -444,6 +515,13 @@ def main():
             best = pd.Series(inter[:, 1:].argmax(axis=1) + 1).map(cls)
             m = tracks.t == t
             tracks.loc[m, "class"] = tracks.loc[m, "cell_id"].map(best).to_numpy()
+    if transforms is not None:
+        # Positions above are in the first time point's frame; report the measured ones too.
+        for k, t in enumerate(numbers):
+            m = tracks.t == t
+            aligned = tracks.loc[m, ["z_um", "y_um", "x_um"]].to_numpy()
+            r, tt = transforms[k]
+            tracks.loc[m, ["z_um", "y_um", "x_um"]] = (aligned - tt) @ r  # r^T (x - t), row-wise
     summary = summarize(tracks)
 
     out, name = p.out or p.prefix.parent, p.prefix.name
@@ -451,7 +529,11 @@ def main():
     tracks.round(3).to_csv(out / f"{name}_tracks.csv", index=False)
     summary.to_csv(out / f"{name}_track_summary.csv", index=False)
     events.to_csv(out / f"{name}_events.csv", index=False)
-    drift.round(4).to_csv(out / f"{name}_drift.csv", index=False)
+    if alignment is not None:
+        alignment["t"] = alignment.t.map(dict(enumerate(numbers)))
+        alignment.round(4).to_csv(out / f"{name}_alignment.csv", index=False)
+    else:
+        drift.round(4).to_csv(out / f"{name}_drift.csv", index=False)
 
     import tifffile
 
@@ -474,7 +556,12 @@ def main():
     print(f"{len(frames)} time points, {tracks.groupby('t').size().tolist()} cells")
     for k in range(1, len(frames)):
         s = steps[k - 1]
-        print(f"  t{numbers[k - 1]} -> t{numbers[k]}: drift {np.round(drift.iloc[k, 2:5].to_numpy(float), 2)} µm, "
+        if alignment is not None:
+            a = alignment.iloc[k - 1]
+            moved = f"turned {a.rotation_deg:.2f}° (fit on {a.cells_fitted} cells, RMS {a.rms_residual_um:.2f} µm)"
+        else:
+            moved = f"drift {np.round(drift.iloc[k, 2:5].to_numpy(float), 2)} µm"
+        print(f"  t{numbers[k - 1]} -> t{numbers[k]}: {moved}, "
               f"{len(s['links'])} links (median IoU {np.median([v for *_, v in s['links']]):.2f}), "
               f"{len(s['splits'])} splits, {len(s['merges'])} merges, {len(s['starts'])} starts, "
               f"{len(s['ends'])} ends")
@@ -485,7 +572,8 @@ def main():
         n = skip_check(frames, steps, shifts, p.min_iou, p.min_inside)
         print(f"  skip check, direct t -> t+2 links vs the two-step chain: {n['agree']} agree, "
               f"{n['differ']} differ, {n['unlinked']} without a direct link")
-    print(f"-> {out / name}_tracks.csv, _track_summary.csv, _events.csv, _drift.csv, _tracks.tif, "
+    print(f"-> {out / name}_tracks.csv, _track_summary.csv, _events.csv, "
+          f"{'_alignment.csv' if alignment is not None else '_drift.csv'}, _tracks.tif, "
           f"_tNN_tracks.tif, _tracks.png")
 
 
