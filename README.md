@@ -10,6 +10,7 @@ The cells are segmented by [3d-cell-segmentation](https://github.com/selenagupta
 time-lapse .czi ──► segment_3d.py --time all ──► one 3D label volume per time point   (3d-cell-segmentation)
                 ──► track_3d.py ─────────────► drift, tracks, speed and volume change per cell, events
                 ──► mesh_3d.py, render_cells.py --color-by-id ──► 3D renders, one color per track   (3d-cell-segmentation)
+                ──► blender/render_tracks.py ──► the tracked cells and their paths in one 3D render
 ```
 
 ## Example: a dense tissue imaged three times, 3.5 minutes apart
@@ -59,6 +60,17 @@ The fitted cells' centroids lie 1.2 to 1.3 µm (RMS) from the fitted motion, whi
 ```bash
 python track_3d.py results/timelapse_1-2-3 --propagate --align                 # reference cells picked automatically
 python track_3d.py results/timelapse_1-2-3 --propagate --reference 12 40 77    # ids in the first time point's labels
+```
+
+### Paths in Blender (`blender/render_tracks.py`)
+
+![The 54 cells followed through all three time points (--propagate --align), see-through in their track colors, with each path drawn 5 times longer than it is](docs/tracks_render.png)
+
+The cells of the first time point are drawn see-through in their track colors (the same colors as `_tracks.png` and `render_cells.py --color-by-id`; gray for cells not followed throughout), and each followed cell's path is a tube through its centroids, with a sphere at each time point and the biggest at the last. The followed cells move a median 1.4 µm per step, so the paths are drawn 5 times longer than they are (`--scale`). The paths use positions in the first time point's frame, so they match the first time point's cells, or any time point's after `--align`. Headless Cycles, 80 s on 4 cores.
+
+```bash
+python mesh_3d.py results/timelapse_1-2-3_t00_tracks.tif -o results/meshes_t00     # in 3d-cell-segmentation
+python blender/render_tracks.py results/timelapse_1-2-3_tracks.csv results/meshes_t00/cells.obj -o results/tracks_render.png
 ```
 
 ### Photobleaching check
@@ -115,7 +127,7 @@ poetry install            # or: python3 -m venv .venv && .venv/bin/pip install -
 poetry run pytest         # 12 tests on synthetic time-lapses with known motion and fading
 ```
 
-Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
+`pip install bpy` (or Blender itself) for `blender/render_tracks.py`. Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
 ## Tests
 
