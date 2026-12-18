@@ -61,6 +61,19 @@ python track_3d.py results/timelapse_1-2-3 --propagate --align                 #
 python track_3d.py results/timelapse_1-2-3 --propagate --reference 12 40 77    # ids in the first time point's labels
 ```
 
+### Photobleaching check
+
+Every run that has the overview files also checks each channel for fading (`bleaching.py`). It measures the signal inside the segmented tissue, minus the background outside it, at each time point and fits an exponential decay. It also compares the share of tissue above a threshold fixed at the first time point with the share above each time point's own (Otsu) threshold.
+
+![Brightness per time point with the fitted decay, and the share of tissue kept by a fixed and an adaptive threshold](docs/bleaching.png)
+
+| Channel | Signal over the time-lapse | Fitted fading | Tissue above the first time point's threshold, at the last | Above its own threshold |
+|---|---|---|---|---|
+| magenta (membranes) | −7.1 % | 3.6 % per step (τ = 96 min) | 30.6 % | 33.1 % |
+| green | +5.0 % | none | 7.8 % | 7.7 % |
+
+The membranes fade slowly: over these three time points, a fixed threshold loses 8 % of the tissue it should keep. At 3.6 % per step the signal halves in about 19 steps, which a longer time-lapse would reach. `segment_3d.py` thresholds every time point on its own, which follows the fading. Each cell's mean intensity per channel goes into `_tracks.csv`, as measured and as a signal corrected for fading. The correction subtracts that time point's background and multiplies by exp(t / τ). The camera offset does not fade, so it is not scaled.
+
 Segmentation took 272 s for the three time points (3.6 GB peak memory), tracking 95 s with `--propagate` (3.2 GB), on a 4-core cloud VM.
 
 ## How it works (`track_3d.py`)
@@ -82,10 +95,11 @@ python track_3d.py -h                           # every parameter
 
 | File | Contents |
 |---|---|
-| `<name>_tracks.csv` | One row per cell per time point: track, cell id, volume, position as measured and in the first time point's frame (drift removed, or aligned with `--align`), IoU with the time point before, edge contact, class, parent track |
+| `<name>_tracks.csv` | One row per cell per time point: track, cell id, volume, position as measured and in the first time point's frame (drift removed, or aligned with `--align`), IoU with the time point before, edge contact, class, parent track, and per channel the cell's mean intensity and its bleach-corrected signal |
 | `<name>_track_summary.csv` | One row per track: first and last time point, parent, net displacement, path length, mean speed (µm/min), volume change |
 | `<name>_events.csv` | Splits, merges, starts and ends |
 | `<name>_drift.csv` | Drift per step and in total (µm) |
+| `<name>_bleaching.csv`, `<name>_bleaching.png` | Per channel and time point: mean inside and outside the tissue, signal, Otsu threshold, share of tissue above the first and the own threshold, and the fitted decay |
 | `<name>_alignment.csv` | With `--align`, instead of `_drift.csv`: per step, the fitted turn, the turn from the first time point, how many cells the fit used and which (ids at the time point before), and their RMS distance from the fitted motion |
 | `<name>_tracks.tif`, `<name>_tNN_tracks.tif` | Cells painted with their track id: one T Z Y X stack for Fiji or napari, and one 3D file per time point for `mesh_3d.py`; with `--align`, resampled into the first time point's frame |
 | `<name>_tracks.png` | One z plane per time point colored by track, and each followed cell's path |
@@ -98,11 +112,11 @@ python track_3d.py -h                           # every parameter
 
 ```bash
 poetry install            # or: python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
-poetry run pytest         # 9 tests on synthetic time-lapses with known motion
+poetry run pytest         # 12 tests on synthetic time-lapses with known motion and fading
 ```
 
 Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
 ## Tests
 
-The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells.
+The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens.

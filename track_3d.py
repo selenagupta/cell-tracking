@@ -31,7 +31,9 @@ Writes `<name>_tracks.csv` (one row per cell per time point: track, cell id,
 volume, position as measured and drift-corrected), `<name>_track_summary.csv`
 (one row per track: span, parent, net displacement, path length, speed,
 volume change), `<name>_events.csv` (splits, merges, starts, ends),
-`<name>_drift.csv`, `<name>_tracks.tif` (cells painted with their track id,
+`<name>_drift.csv` (or `<name>_alignment.csv` with --align),
+`<name>_bleaching.csv` and `.png` (photobleaching check, see bleaching.py),
+`<name>_tracks.tif` (cells painted with their track id,
 T Z Y X for Fiji or napari; also one `<name>_tNN_tracks.tif` per time point
 for 3d-cell-segmentation's mesh_3d.py) and `<name>_tracks.png`.
 """
@@ -435,6 +437,16 @@ def plot(frames, tracks, spacing, path, z=None, images=None, arrow_scale=5.0):
     plt.close(fig)
 
 
+def raw_channels(overview):
+    """The two raw channels of segment_3d.py's <name>_overview.tif, and their names."""
+    import tifffile
+
+    with tifffile.TiffFile(overview) as tif:
+        stack = tif.asarray()
+        names = list((tif.imagej_metadata or {}).get("Labels", []))[:2] or ["channel_0", "channel_1"]
+    return names, [stack[:, 0], stack[:, 1]]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("prefix", type=Path,
@@ -484,6 +496,15 @@ def main():
         images = [membrane_image(o, p.membrane) for o in overviews]
     elif p.propagate:
         raise SystemExit("--propagate needs the <name>_tNN_overview.tif files from segment_3d.py")
+    bleach = fits = factors = None
+    if images is not None:
+        # Photobleaching check on the raw channels, inside the segmented tissue.
+        import bleaching
+
+        loaded = [raw_channels(o) for o in overviews]
+        names, channels = loaded[0][0], [c for _, c in loaded]
+        bleach = bleaching.measure(channels, [f > 0 for f in frames], times, names)
+        fits, factors = bleaching.corrections(bleach)
     if p.no_drift:
         shifts = [np.zeros(3)] * len(frames)
     else:
@@ -515,6 +536,17 @@ def main():
             best = pd.Series(inter[:, 1:].argmax(axis=1) + 1).map(cls)
             m = tracks.t == t
             tracks.loc[m, "class"] = tracks.loc[m, "cell_id"].map(best).to_numpy()
+    if bleach is not None:
+        # Each cell's mean intensity per channel, as measured and corrected for bleaching.
+        from registration import resample
+
+        parts = []
+        for k, t in enumerate(numbers):
+            chans = channels[k]
+            if transforms is not None:
+                chans = [resample(c, spacing, *transforms[k], order=1) for c in chans]
+            parts.append(bleaching.cell_means(frames[k], chans, names, bleach, factors, k).assign(t=t))
+        tracks = tracks.merge(pd.concat(parts), on=["t", "cell_id"], how="left")
     if transforms is not None:
         # Positions above are in the first time point's frame; report the measured ones too.
         for k, t in enumerate(numbers):
@@ -529,6 +561,10 @@ def main():
     tracks.round(3).to_csv(out / f"{name}_tracks.csv", index=False)
     summary.to_csv(out / f"{name}_track_summary.csv", index=False)
     events.to_csv(out / f"{name}_events.csv", index=False)
+    if bleach is not None:
+        bleach["t"] = bleach.t.map(dict(enumerate(numbers)))
+        bleach.merge(fits, on="channel").round(5).to_csv(out / f"{name}_bleaching.csv", index=False)
+        bleaching.plot(bleach, fits, out / f"{name}_bleaching.png")
     if alignment is not None:
         alignment["t"] = alignment.t.map(dict(enumerate(numbers)))
         alignment.round(4).to_csv(out / f"{name}_alignment.csv", index=False)
@@ -568,6 +604,14 @@ def main():
     print(f"  {len(full)} tracks span all time points; median speed "
           f"{full.mean_speed_um_per_min.median():.2f} µm/min, median volume change "
           f"{full.volume_change_pct.median():+.1f} %")
+    if bleach is not None:
+        last = bleach[bleach.t == numbers[-1]].set_index("channel")
+        for _, f in fits.iterrows():
+            fade = f"{100 * f.loss_per_step:.1f} % per step" if np.isfinite(f.tau_s) else "no fading"
+            print(f"  bleaching, {f.channel}: signal {100 * f.total_change:+.1f} % over the time-lapse ({fade}); "
+                  f"a threshold fixed at the first time point keeps "
+                  f"{100 * last.loc[f.channel, 'tissue_above_fixed_threshold']:.1f} % of the tissue at the last, "
+                  f"its own threshold {100 * last.loc[f.channel, 'tissue_above_own_threshold']:.1f} %")
     if len(frames) > 2:
         n = skip_check(frames, steps, shifts, p.min_iou, p.min_inside)
         print(f"  skip check, direct t -> t+2 links vs the two-step chain: {n['agree']} agree, "
