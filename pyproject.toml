@@ -1,0 +1,31 @@
+[project]
+name = "cell-tracking"
+version = "0.1.0"
+description = "Collective cell migration tracking: follow segmented cells through 3D time-lapses"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "numpy>=1.26",
+    "scipy>=1.13",
+    "scikit-image>=0.26",
+    "tifffile",
+    "imagecodecs",
+    "pandas",
+    "matplotlib",
+]
+
+[tool.poetry]
+# A set of scripts, not an installable package: `poetry install` sets up the environment only.
+package-mode = false
+
+[tool.poetry.group.dev.dependencies]
+pytest = ">=8.0"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+filterwarnings = ["ignore::DeprecationWarning:skimage.*"]
+
+[build-system]
+requires = ["poetry-core>=2.0.0,<3.0.0"]
+build-backend = "poetry.core.masonry.api"
