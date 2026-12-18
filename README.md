@@ -188,6 +188,14 @@ poetry run pytest         # 22 tests on synthetic time-lapses with known motion 
 
 `pip install bpy` (or Blender itself) for `blender/render_tracks.py`. Python 3.12 or newer. Segmentation, meshes and renders need [3d-cell-segmentation](https://github.com/selenagupta/3d-cell-segmentation).
 
+With Docker (the image installs the locked dependencies; the 22 tests pass inside it):
+
+```bash
+docker build -t cell-tracking .
+docker run --rm -v "$PWD/results:/data" cell-tracking track_3d.py /data/timelapse --align --chunked
+docker build --build-arg WITH_BLENDER=1 -t cell-tracking:blender .   # adds bpy for blender/render_tracks.py
+```
+
 ## Tests
 
 The tests build tissues as Voronoi cells inside an ellipsoid, move them by a known drift plus a small random movement per cell, and shuffle the cell ids at every time point. They cover drift recovery, links through drift and movement, split and end events, and carrying cells forward to undo a merge in the next time point's segmentation. The alignment tests turn a sheet of cells by a known angle per step: the rigid fit (exact on points, and ignoring a migrating third), resampling a label volume, fixing the links the turn breaks, and leaving a migrating group of cells out of the fit, picked automatically or from given reference cells. The bleaching tests fade one channel of a synthetic tissue at a known rate: the fitted rate, corrected per-cell signals, a fixed threshold losing tissue where an adaptive one does not, and no correction for a channel that brightens. The spot tests cover leaving far spots unlinked, gap closing on blinking spots, recovering the drift and the diffusion coefficient, detecting rendered spots, and reading the alignment that `track_3d.py --align` writes. The storage tests cover the lazy lists, an OME-Zarr round trip with labels, per-time-point runs with Dask, and `--chunked` giving the same tracks and track ids as a run in memory.
