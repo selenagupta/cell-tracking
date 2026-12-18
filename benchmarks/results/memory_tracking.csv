@@ -1,0 +1,5 @@
+mode,time_points,seconds,peak_gb,same_tracks
+in memory,4,44.9,2.36,True
+chunked,4,52.2,2.32,True
+in memory,12,124.4,6.73,True
+chunked,12,139.5,2.32,True

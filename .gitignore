@@ -11,3 +11,4 @@ results/
 *.npy
 
 .DS_Store
+!benchmarks/results/

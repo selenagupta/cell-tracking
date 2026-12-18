@@ -5,3 +5,6 @@ tifffile
 imagecodecs
 pandas
 matplotlib
+zarr>=3
+dask>=2025
+czifile>=2026.12.12
