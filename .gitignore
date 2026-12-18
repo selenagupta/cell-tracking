@@ -1,0 +1,13 @@
+# Python
+.venv/
+__pycache__/
+*.pyc
+
+# Microscopy data and generated results (large)
+*.czi
+results/
+*.tif
+*.tiff
+*.npy
+
+.DS_Store
